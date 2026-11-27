@@ -292,7 +292,7 @@ const ServiceDetail: React.FC = () => {
         return;
       }
       const wsUrl = import.meta.env.VITE_API_URL.replace(/^http/, 'ws');
-      const newWs = new WebSocket(`${wsUrl}/ws/logs/${name}?file=${selectedLogFile}&search=${encodeURIComponent(searchTerm)}`);
+      const newWs = new WebSocket(`${wsUrl}/ws/logs/${name}?file=${encodeURIComponent(selectedLogFile)}&search=${encodeURIComponent(searchTerm)}`);
       newWs.onopen = () => {
         message.success('Auto-update started.');
       };
@@ -576,6 +576,11 @@ const ServiceDetail: React.FC = () => {
                     onChange={(val) => setTimeRange([new Date(val[0]), new Date(val[1])])}
                   />
                 </div>
+              )}
+              {selectedLogFile?.startsWith('docker:') && (
+                <span style={{ color: 'rgba(0,0,0,0.45)' }} title="Read from docker logs (json-file, rotated by docker); no file time cache is used.">
+                  docker logs
+                </span>
               )}
               <Input
                 placeholder="Search logs"

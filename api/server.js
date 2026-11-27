@@ -173,21 +173,32 @@ function startServer() {
                     return;
                 }
 
-                const unwatch = await DockerModule.monitorServiceLogs(serviceName, file, (logLine) => {
-                    if (ws.readyState === WebSocket.OPEN) {
-                        ws.send(logLine);
+                let unwatch = null;
+                let closed = false;
+                const stop = () => {
+                    closed = true;
+                    if (unwatch) {
+                        unwatch();
+                        unwatch = null;
                     }
-                }, search);
+                };
 
                 ws.on('close', () => {
                     console.log('Client disconnected, stopping log watch.');
-                    unwatch();
+                    stop();
                 });
 
                 ws.on('error', (error) => {
                     console.error('WebSocket error:', error);
-                    unwatch();
+                    stop();
                 });
+
+                unwatch = await DockerModule.monitorServiceLogs(serviceName, file, (logLine) => {
+                    if (ws.readyState === WebSocket.OPEN) {
+                        ws.send(logLine);
+                    }
+                }, search);
+                if (closed) stop();
             });
         } else {
             socket.destroy();

@@ -1,6 +1,7 @@
-const { exec } = require('child_process');
+const { exec, execFile, spawn } = require('child_process');
 const { promisify } = require('util');
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -10,6 +11,9 @@ const { parse, stringify } = require('envfile');
 const EnvUtils = require('./utils/envUtils');
 const YmlUtils = require('./utils/ymlUtils');
 const ConfigUtils = require('./utils/configUtils');
+const DockerLogUtils = require('./utils/dockerLogUtils');
+
+const DOCKER_LOG_MAX_BUFFER = 256 * 1024 * 1024;
 
 let PowerAction = Object.freeze({
     START: "START",
@@ -392,12 +396,93 @@ class DockerModule {
     }
 
     /**
+     * 列出 compose project 底下的容器；只有這份清單裡的名稱才能拿去呼叫 docker logs。
+     * @param {string} serviceName
+     * @returns {Promise<Array<{name: string, state: string}>>}
+     */
+    async #listComposeContainers(serviceName) {
+        try {
+            const { stdout } = await execFileAsync('docker', [
+                'ps', '-a',
+                '--filter', `label=com.docker.compose.project=${serviceName}`,
+                '--format', '{{.Names}}\t{{.State}}',
+            ], { encoding: 'utf-8' });
+            return DockerLogUtils.parseDockerPs(stdout);
+        } catch (error) {
+            console.error(`Error listing containers for "${serviceName}": ${error.message}`);
+            return [];
+        }
+    }
+
+    /**
+     * 把 logFileName 解成通過白名單的容器名稱；不是虛擬項目回 undefined，不在清單內回 null。
+     * @returns {Promise<string|null|undefined>}
+     */
+    async #resolveDockerLog(serviceName, logFileName) {
+        const container = DockerLogUtils.parseDockerLogName(logFileName);
+        if (container === null) return undefined;
+        const containers = await this.#listComposeContainers(serviceName);
+        return containers.some(c => c.name === container) ? container : null;
+    }
+
+    /**
+     * 執行 docker logs（stdout 與 stderr 依時間合併）。
+     * @returns {Promise<Array<{line: string, ms: number|null, subMs: number}>>}
+     */
+    async #dockerLogEntries(container, extraArgs = []) {
+        const { stdout, stderr } = await execFileAsync('docker', ['logs', '--timestamps', ...extraArgs, container], {
+            encoding: 'utf-8',
+            maxBuffer: DOCKER_LOG_MAX_BUFFER,
+        });
+        return DockerLogUtils.mergeDockerOutputs(stdout, stderr);
+    }
+
+    async #monitorDockerLogs(container, onLineCallback, search) {
+        const child = spawn('docker', ['logs', '-f', '--tail', '0', '--timestamps', container], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        const attach = (stream) => {
+            let rest = '';
+            stream.setEncoding('utf-8');
+            stream.on('data', (chunk) => {
+                const parts = (rest + chunk).split('\n');
+                rest = parts.pop();
+                for (const part of parts) {
+                    const line = part.endsWith('\r') ? part.slice(0, -1) : part;
+                    if (line && (!search || line.includes(search))) onLineCallback(line);
+                }
+            });
+        };
+        attach(child.stdout);
+        attach(child.stderr);
+        child.on('error', (error) => console.error(`docker logs -f failed for "${container}": ${error.message}`));
+        console.log(`Started monitoring docker logs of "${container}"`);
+        return () => {
+            child.kill('SIGTERM');
+            console.log(`Stopped monitoring docker logs of "${container}"`);
+        };
+    }
+
+    /**
      * @param {string} serviceName 
      * @returns {Promise<Array<string>>}
      */
     async getServiceLogs(serviceName) {
         if (!(await this.#checkServiceExists(serviceName))) return [];
+        const files = await this.#listLogFiles(serviceName);
+        const containers = await this.#listComposeContainers(serviceName);
+        // 已有檔案 log 時，停掉的舊容器不列，避免跟檔案重複
+        const virtual = containers
+            .filter(c => files.length === 0 || c.state === 'running')
+            .map(c => DockerLogUtils.toDockerLogName(c.name));
+        return [...files, ...virtual];
+    }
 
+    /**
+     * @param {string} serviceName 
+     * @returns {Promise<Array<string>>}
+     */
+    async #listLogFiles(serviceName) {
         let targetDir = path.join(this.#containerDir, serviceName, 'logs');
         if (!fs.existsSync(targetDir)) return [];
 
@@ -476,6 +561,13 @@ class DockerModule {
     async monitorServiceLogs(serviceName, logFileName, onLineCallback, search = '') {
         if (!(await this.#checkServiceExists(serviceName))) return () => {};
 
+        const dockerContainer = await this.#resolveDockerLog(serviceName, logFileName);
+        if (dockerContainer === null) {
+            console.error(`Error: Docker log "${logFileName}" not found for service "${serviceName}"`);
+            return () => {};
+        }
+        if (dockerContainer) return this.#monitorDockerLogs(dockerContainer, onLineCallback, search);
+
         let logFilePath = path.join(this.#containerDir, serviceName, 'logs', logFileName);
         if (!fs.existsSync(logFilePath)) {
             console.error(`Error: Log file "${logFileName}" not found for service "${serviceName}"`);
@@ -519,6 +611,21 @@ class DockerModule {
      */
     async getLogLines(serviceName, logFileName, startLine, numLines) {
         if (!(await this.#checkServiceExists(serviceName))) return [];
+
+        const dockerContainer = await this.#resolveDockerLog(serviceName, logFileName);
+        if (dockerContainer === null) return [];
+        if (dockerContainer) {
+            if (!(numLines > 0)) return [];
+            try {
+                const negative = startLine < 0;
+                const entries = await this.#dockerLogEntries(dockerContainer, negative ? ['--tail', String(-startLine)] : []);
+                const lines = entries.map(e => e.line);
+                return negative ? lines.slice(0, numLines) : lines.slice(startLine, startLine + numLines);
+            } catch (error) {
+                console.error(`Error reading docker logs of "${dockerContainer}": ${error.message}`);
+                return [];
+            }
+        }
         
         let logFilePath = path.join(this.#containerDir, serviceName, 'logs', logFileName);
         if (!fs.existsSync(logFilePath)) {
@@ -564,6 +671,10 @@ class DockerModule {
      */
    async searchLogLinesByTimeRange(serviceName, logFileName, startTime, endTime, limit = 1000, offset = 0, search = '') {
        if (!(await this.#checkServiceExists(serviceName))) return { lines: [], total: 0 };
+
+       const dockerContainer = await this.#resolveDockerLog(serviceName, logFileName);
+       if (dockerContainer === null) return { lines: [], total: 0 };
+       if (dockerContainer) return this.#searchDockerLogs(dockerContainer, startTime, endTime, limit, offset, search);
 
        const logFilePath = path.join(this.#containerDir, serviceName, 'logs', logFileName);
        if (!fs.existsSync(logFilePath)) {
@@ -614,7 +725,28 @@ class DockerModule {
        }
    }
 
-    
+    async #searchDockerLogs(container, startTime, endTime, limit = 1000, offset = 0, search = '') {
+        const startTs = startTime ? new Date(startTime).getTime() : null;
+        const endTs = endTime ? new Date(endTime).getTime() : null;
+        if ((startTime && isNaN(startTs)) || (endTime && isNaN(endTs))) {
+            console.error('Error: Invalid time format');
+            return { lines: [], total: 0 };
+        }
+        const args = [];
+        if (startTs != null) args.push('--since', DockerLogUtils.toDockerTime(startTs));
+        // --until 以秒計且不含尾端，多給 1 秒再由精確過濾收斂
+        if (endTs != null) args.push('--until', DockerLogUtils.toDockerTime(endTs + 1000));
+        try {
+            let entries = await this.#dockerLogEntries(container, args);
+            entries = DockerLogUtils.filterByTimeRange(entries, startTs, endTs);
+            entries = DockerLogUtils.filterBySearch(entries, search);
+            const lines = entries.map(e => e.line);
+            return { lines: lines.slice(offset, offset + limit), total: lines.length };
+        } catch (error) {
+            console.error(`Error searching docker logs of "${container}": ${error.message}`);
+            return { lines: [], total: 0 };
+        }
+    }
 
     /**
      * Find the first valid timestamp in the file.
@@ -824,6 +956,18 @@ class DockerModule {
      */
     async getLogFileTimeRange(serviceName, logFileName) {
         if (!(await this.#checkServiceExists(serviceName))) return { start: null, end: null };
+
+        // docker 虛擬項目沒有檔案，不走 time cache，也不在 logs 目錄留下任何檔案
+        const dockerContainer = await this.#resolveDockerLog(serviceName, logFileName);
+        if (dockerContainer === null) return { start: null, end: null };
+        if (dockerContainer) {
+            try {
+                return DockerLogUtils.getTimeRangeOfEntries(await this.#dockerLogEntries(dockerContainer));
+            } catch (error) {
+                console.error(`Error calculating docker time range for "${dockerContainer}": ${error.message}`);
+                return { start: null, end: null };
+            }
+        }
 
         const logFilePath = path.join(this.#containerDir, serviceName, 'logs', logFileName);
         
