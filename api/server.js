@@ -5,6 +5,7 @@ const cors = require('cors');
 const WebSocket = require('ws');
 const url = require('url');
 const DockerModule = require('../dockerModule');
+const { createWriteGuard } = require('../utils/writeGuard');
 require("dotenv").config();
 
 const app = express();
@@ -13,6 +14,7 @@ const apiAddr = process.env.API_ADDR || 'localhost';
 
 // Middleware
 app.use(cors());
+app.use(createWriteGuard());
 app.use(express.json());
 
 // --- Service Management Endpoints ---
