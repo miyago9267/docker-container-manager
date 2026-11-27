@@ -55,3 +55,23 @@ export function filterAndSort(
     return byName(a, b) * (view.sortKey === 'name' ? dir : 1);
   });
 }
+
+export type ViewMode = 'list' | 'grid';
+
+const MODE_KEY = 'dcm.dashboard.mode';
+
+export function loadMode(): ViewMode {
+  try {
+    return localStorage.getItem(MODE_KEY) === 'grid' ? 'grid' : 'list';
+  } catch {
+    return 'list';
+  }
+}
+
+export function saveMode(mode: ViewMode): void {
+  try {
+    localStorage.setItem(MODE_KEY, mode);
+  } catch {
+    // storage 不可用時只是不記住
+  }
+}
