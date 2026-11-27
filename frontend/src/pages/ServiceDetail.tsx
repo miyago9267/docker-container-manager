@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { CopyOutlined } from '@ant-design/icons';
-import { Button, message, notification, Card, Spin, Badge, Tabs, Table, Select, DatePicker, Form, Switch, Input } from 'antd';
+import { Button, Popconfirm, message, notification, Card, Spin, Badge, Tabs, Table, Select, DatePicker, Form, Switch, Input } from 'antd';
 import { useQuery, useMutation, useQueryClient, useQueries } from '@tanstack/react-query';
 import { getServiceStatus, powerAction, getServiceConfig, getServiceConfigData, getLogFiles, readLogFile, searchLogLinesByTimeRange, getLogFileTimeRange } from '../api/client';
 import type { SearchLogResult } from '../api/client';
@@ -24,7 +24,7 @@ const ServiceDetail: React.FC = () => {
   const { name } = useParams<{ name: string }>();
   const queryClient = useQueryClient();
   const [isPolling, setIsPolling] = useState(false);
-  const [lastAction, setLastAction] = useState<'start' | 'stop' | 'restart' | 'down' | null>(null);
+  const [lastAction, setLastAction] = useState<'start' | 'stop' | 'restart' | null>(null);
   const [selectedLogFile, setSelectedLogFile] = useState<string | null>(null);
   const [nextLineToFetch, setNextLineToFetch] = useState<number | null>(null);
   const [timeRange, setTimeRange] = useState<[Date | null, Date | null]>([null, null]);
@@ -157,7 +157,8 @@ const ServiceDetail: React.FC = () => {
     if (!name || !configData) return null;
 
     // Prioritize specific extensions if they exist
-    const image = (configData?.dockerCompose as any)?.services?.[name]?.image;
+    const composeServices = (configData?.dockerCompose as any)?.services ?? {};
+    const image = (composeServices[name] ?? composeServices[Object.keys(composeServices)[0]])?.image;
     if (image) {
       const extensionKey = Object.keys(extensions).find(prefix => image.startsWith(prefix) && prefix !== 'config-editor');
       if (extensionKey) {
@@ -178,8 +179,7 @@ const ServiceDetail: React.FC = () => {
   useEffect(() => {
     if (statusData) {
       if ((lastAction === 'start' && statusData.status === 'Up') ||
-        (lastAction === 'stop' && statusData.status === 'Down') ||
-        (lastAction === 'down' && statusData.status === 'Down')) {
+        (lastAction === 'stop' && statusData.status === 'Down')) {
         setIsPolling(false);
         setLastAction(null);
       }
@@ -201,9 +201,12 @@ const ServiceDetail: React.FC = () => {
   }, [isPolling, name]);
 
   const { mutate, isPending, variables } = useMutation({
-    mutationFn: (action: 'start' | 'stop' | 'restart' | 'down') => {
+    mutationFn: (action: 'start' | 'stop' | 'restart') => {
       setLastAction(action);
-      return powerAction(name!, action)
+      return powerAction(name!, action).then(res => {
+        if (res.data?.success === false) throw new Error(res.data.message ?? 'Action failed');
+        return res;
+      });
     },
     onSuccess: (_, action) => {
       message.success(`Action '${action}' initiated for ${name}.`);
@@ -213,11 +216,14 @@ const ServiceDetail: React.FC = () => {
       queryClient.invalidateQueries({ queryKey: ['serviceStatus', name] });
     },
     onError: (error, action) => {
-      message.error(`Failed to perform '${action}' on ${name}: ${error.message}`);
+      const serverMessage = (error as { response?: { data?: { message?: string } } }).response?.data?.message;
+      message.error(`Failed to perform '${action}' on ${name}: ${serverMessage ?? error.message}`);
     },
   });
 
-  const handlePowerAction = (action: 'start' | 'stop' | 'restart' | 'down') => {
+  const isMainService = name === 'rc-main-service';
+
+  const handlePowerAction = (action: 'start' | 'stop' | 'restart') => {
     mutate(action);
   };
 
@@ -497,15 +503,32 @@ const ServiceDetail: React.FC = () => {
         <Card title="Control Panel" style={{ marginBottom: 24 }}>
           <div style={{ display: 'flex', gap: '8px' }}>
             <Button onClick={() => handlePowerAction('start')} disabled={isPending} loading={isPending && variables === 'start'}>Start</Button>
-            <Button onClick={() => handlePowerAction('stop')} disabled={isPending} loading={isPending && variables === 'stop'}>Stop</Button>
-            {/* <Button onClick={() => handlePowerAction('restart')} disabled={isPending} loading={isPending && variables === 'restart'}>Restart</Button> */}
-            {/* <Button onClick={() => handlePowerAction('down')} danger disabled={isPending} loading={isPending && variables === 'down'}>Down</Button> */}
+            <Popconfirm
+              title={`Stop ${name}?`}
+              description={isMainService ? 'This will disconnect all voice connections.' : undefined}
+              okText="Stop"
+              okButtonProps={{ danger: true }}
+              onConfirm={() => handlePowerAction('stop')}
+              disabled={isPending}
+            >
+              <Button disabled={isPending} loading={isPending && variables === 'stop'}>Stop</Button>
+            </Popconfirm>
+            <Popconfirm
+              title={`Restart ${name}?`}
+              description={isMainService ? 'This will disconnect all voice connections.' : undefined}
+              okText="Restart"
+              okButtonProps={{ danger: true }}
+              onConfirm={() => handlePowerAction('restart')}
+              disabled={isPending}
+            >
+              <Button disabled={isPending} loading={isPending && variables === 'restart'}>Restart</Button>
+            </Popconfirm>
           </div>
         </Card>
 
         {configDataFromUtils && !configDataFromUtils.error && configDataFromUtils.network && (
           <Card title="Network Configuration" style={{ marginBottom: 24 }}>
-            <NetworkConfig network={configDataFromUtils.network} />
+            <NetworkConfig network={configDataFromUtils.network} image={configDataFromUtils.image} composeFile={configDataFromUtils.composeFile} />
           </Card>
         )}
         <Card title="Configuration" style={{ marginBottom: 24 }}>

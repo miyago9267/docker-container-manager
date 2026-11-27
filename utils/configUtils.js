@@ -1,6 +1,7 @@
 const fs = require("fs").promises;
 const path = require("path");
 const YmlUtils = require("./ymlUtils");
+const { selectComposeFile, describeCompose } = require("./composeUtils");
 
 let hostIp = process.env.HOST_IP;
 if (!hostIp) throw new Error("Error: HOST_IP environment variable is not set.");
@@ -122,59 +123,18 @@ networks:
     }
 
     /**
-     * Reads and parses configuration data from a specified directory.
-     * @param {string} directoryPath
-     * @returns {Promise<ConfigData>} - The parsed configuration data.
+     * Reads the compose file chosen for the service and summarizes image and network.
+     * @param {string} directoryPath - service directory
+     * @param {string} [composePath] - compose file to read; defaults to the active one
+     * @returns {Promise<object>}
      */
-    static async getConfigData(directoryPath) {
+    static async getConfigData(directoryPath, composePath) {
         try {
-            const filePath = path.join(directoryPath, "docker-compose.yml");
-            const content = await fs.readFile(filePath, "utf8");
-
-            const configVersion = ConfigUtils.identifyConfigVersion(filePath);
-            if (!configVersion) throw new Error("Unsupported or missing configuration version.");
-
-
-            const parsedData = await YmlUtils.loadFromPath(filePath);
-            const serviceName = Object.keys(parsedData.services)[0];
-
-            const networkConfig = parsedData.services[serviceName].networks;
-
-            /**@type {ConfigData} */
-            let configData = {
-                service_name: serviceName,
-                network: {},
-            }
-            
-            if (networkConfig.ipvlan_net) configData.network.type = "external";
-            else if (networkConfig[`${serviceName}_net`]) configData.network.type = "internal";
-            else throw new Error("Unknown network configuration.");
-
-            if (configData.network.type === "internal") {
-                const ports = parsedData.services[serviceName].ports[0];
-                const extraHost = parsedData.services[serviceName].extra_hosts[0];
-                const subnet = parsedData.networks[`${serviceName}_net`].ipam.config[0].subnet;
-
-                const [mappingDstIPv4, mappingDstPort, mappingSrcPort] = ports.split(":");
-                const internalNetSegment = subnet.split(".0.0/16")[0];
-
-                configData.network.mappingDstIPv4 = mappingDstIPv4;
-                configData.network.mappingDstPort = mappingDstPort;
-                configData.network.mappingSrcPort = mappingSrcPort;
-                configData.network.internalNetSegment = internalNetSegment;
-            }
-
-            if (configData.network.type === "external") {
-                const extraHost = parsedData.services[serviceName].extra_hosts[0];
-                const externalIPv4 = networkConfig.ipvlan_net.ipv4_address;
-                const externalIPv6 = networkConfig.ipvlan_net.ipv6_address;
-                
-                configData.network.externalIPv4 = externalIPv4;
-                configData.network.externalIPv6 = externalIPv6;
-            }
-            
-            return configData;
-
+            const selected = composePath
+                ? { path: composePath, file: path.basename(composePath) }
+                : await selectComposeFile(directoryPath);
+            const parsed = await YmlUtils.loadFromPath(selected.path);
+            return { ...describeCompose(parsed), composeFile: selected.file };
         }
         catch (error) {
             throw new Error(`Failed to read config file: ${error.message}`);

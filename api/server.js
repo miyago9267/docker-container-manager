@@ -31,8 +31,7 @@ app.get('/api/services', async (req, res) => {
 app.get('/api/services/:name/status', async (req, res) => {
     try {
         const { name } = req.params;
-        const isUp = await DockerModule.isServiceUp(name);
-        res.json({ status: isUp ? 'Up' : 'Down' });
+        res.json(await DockerModule.getServiceStatus(name));
     } catch (error) {
         res.status(500).json({ error: error.message });
     }
@@ -42,9 +41,9 @@ app.get('/api/services/:name/status', async (req, res) => {
 app.post('/api/services/:name/power', async (req, res) => {
     try {
         const { name } = req.params;
-        const { action } = req.body;
-        const result = await DockerModule.powerAction(action.toUpperCase(), name);
-        res.json(result);
+        const { action } = req.body || {};
+        const { status, ...body } = await DockerModule.powerAction(action, name);
+        res.status(status || 200).json(body);
     } catch (error) {
         res.status(500).json({ error: error.message });
     }
@@ -76,7 +75,7 @@ app.get('/api/services/:name/config-data', async (req, res) => {
 app.post('/api/services/:name/config/env', async (req, res) => {
     try {
         const { name } = req.params;
-        const { envData } = req.body;
+        const { envData } = req.body || {};
         const result = await DockerModule.writeServiceEnvConfig(name, envData);
         res.json(result);
     } catch (error) {

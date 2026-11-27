@@ -5,6 +5,7 @@ import { List, Card, Badge, Button, Spin, Input, Select, Space, Empty, Segmented
 import { SortAscendingOutlined, SortDescendingOutlined, AppstoreOutlined, UnorderedListOutlined } from '@ant-design/icons';
 import { getServices, getServiceStatus } from '../api/client';
 import { filterAndSort, loadMode, loadView, saveMode, saveView } from '../utils/serviceList';
+import { shortImages } from '../utils/image';
 import type { ListView, ServiceState, SortKey, ViewMode } from '../utils/serviceList';
 
 interface Service {
@@ -13,6 +14,7 @@ interface Service {
 
 interface ServiceStatus {
   status: 'Up' | 'Down';
+  image?: string[] | string;
 }
 
 const ServiceStatusIndicator: React.FC<{ serviceName: string }> = ({ serviceName }) => {
@@ -63,6 +65,10 @@ const Dashboard: React.FC = () => {
   const statuses: Record<string, ServiceState> = {};
   (services ?? []).forEach((name, i) => {
     statuses[name] = statusResults[i]?.data?.status;
+  });
+  const images: Record<string, string> = {};
+  (services ?? []).forEach((name, i) => {
+    images[name] = shortImages(statusResults[i]?.data?.image);
   });
   const visible = filterAndSort(services ?? [], statuses, view);
 
@@ -131,6 +137,12 @@ const Dashboard: React.FC = () => {
                 const tag = STATUS_TAG[statuses[record.name] ?? ''] ?? { color: 'default', text: 'Unknown' };
                 return <Tag color={tag.color}>{tag.text}</Tag>;
               },
+            },
+            {
+              title: 'Image',
+              key: 'image',
+              responsive: ['md'],
+              render: (_: unknown, record) => images[record.name] || '-',
             },
             {
               title: 'Action',

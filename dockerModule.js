@@ -1,6 +1,5 @@
-const { exec, execFile, spawn } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const { promisify } = require('util');
-const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 const path = require('path');
 const fs = require('fs');
@@ -12,21 +11,14 @@ const EnvUtils = require('./utils/envUtils');
 const YmlUtils = require('./utils/ymlUtils');
 const ConfigUtils = require('./utils/configUtils');
 const DockerLogUtils = require('./utils/dockerLogUtils');
+const MaskUtils = require('./utils/maskUtils');
+const { selectComposeFile } = require('./utils/composeUtils');
+const { runPowerAction } = require('./utils/powerUtils');
 
 const DOCKER_LOG_MAX_BUFFER = 256 * 1024 * 1024;
 
-let PowerAction = Object.freeze({
-    START: "START",
-    STOP: "STOP",
-    RESTART: "RESTART",
-});
-
-let processingPowerAction = new Set();
-
 class DockerModule {
     #containerDir;
-
-    PowerAction = PowerAction;
 
     constructor() {
         this.#containerDir = process.env.CONTAINER_DIR;
@@ -214,90 +206,59 @@ class DockerModule {
     }
 
     /**
-     * @param {string} serviceName 
-     * @returns {Promise<boolean>}
+     * 一次 docker ps 取得執行中容器的 image 清單；失敗時回 null。
+     * @param {string} serviceName
+     * @returns {Promise<Array<string>|null>}
      */
-    async isServiceUp(serviceName) {
-        if (!serviceName) {
-            console.error('Error: serviceName parameter is required');
-            return false;
-        }
-
-        
-        if (!(await this.#checkServiceExists(serviceName))) return false;
-        const command = `docker ps -q --filter "label=com.docker.compose.project=${serviceName}" --filter "status=running"`;
-
+    async #runningImages(serviceName) {
         try {
-            const { stdout, stderr } = await execAsync(command, {
-                env: process.env, 
-                shell: '/bin/bash',
-                encoding: 'utf-8',
-            });
-
-            if (stderr) {
-                console.error(`Stderr checking service ${serviceName}: ${stderr.toString()}`);
-            }
-
-            return stdout.trim().length > 0;
-
+            const { stdout, stderr } = await execFileAsync('docker', [
+                'ps',
+                '--filter', `label=com.docker.compose.project=${serviceName}`,
+                '--filter', 'status=running',
+                '--format', '{{.Image}}',
+            ], { encoding: 'utf-8' });
+            if (stderr) console.error(`Stderr checking service ${serviceName}: ${stderr.toString()}`);
+            return [...new Set(stdout.split('\n').map(l => l.trim()).filter(Boolean))];
         } catch (error) {
             console.error(`Error occurred while checking status (Service: ${serviceName}): ${error.message}`);
-            if (error.stderr) console.error(`Stderr: ${error.stderr.toString()}`);
-            return false;
+            return null;
         }
     }
 
     /**
-     * @typedef {Object} PowerActionResult
-     * @property {boolean} success
-     * @property {string} message
-     * 
-     * @param {string} actionType
      * @param {string} serviceName
-     * @returns {Promise<PowerActionResult>}
+     * @returns {Promise<{status: 'Up'|'Down', image: Array<string>}>}
      */
-    async powerAction(actionType, serviceName) {
-        if (!Object.values(PowerAction).includes(actionType)) {
-            console.error(`Error: Invalid actionType "${actionType}". Valid types are: ${Object.values(PowerAction).join(', ')}`);
-            return { success: false, message: 'Invalid action type' };
+    async getServiceStatus(serviceName) {
+        if (!serviceName) {
+            console.error('Error: serviceName parameter is required');
+            return { status: 'Down', image: [] };
         }
+        if (!(await this.#checkServiceExists(serviceName))) return { status: 'Down', image: [] };
+        const images = await this.#runningImages(serviceName);
+        return { status: images && images.length > 0 ? 'Up' : 'Down', image: images || [] };
+    }
 
-        if (processingPowerAction.has(actionType)) {
-            console.error(`Error: Another ${actionType} action is already in progress.`);
-            return { success: false, message: `Another ${actionType} action is already in progress.` };
+    /**
+     * @param {string} serviceName
+     * @returns {Promise<boolean>}
+     */
+    async isServiceUp(serviceName) {
+        return (await this.getServiceStatus(serviceName)).status === 'Up';
+    }
+
+    /**
+     * 電源操作（start / stop / restart）；down 與其他動作會被拒絕。
+     * @param {string} action
+     * @param {string} serviceName
+     * @returns {Promise<{success: boolean, message: string, status: number}>}
+     */
+    async powerAction(action, serviceName) {
+        if (!(await this.#checkServiceExists(serviceName))) {
+            return { success: false, status: 404, message: 'Service not found' };
         }
-
-        processingPowerAction.add(actionType);
-        
-        let result;
-        try {
-            let targetDir = path.join(this.#containerDir, serviceName);
-            let command = `cd $TARGET_DIR && docker-compose ${actionType.toLowerCase()}`;
-            
-            const { stdout, stderr } = await execAsync(command, {
-                env: {
-                    ...process.env,
-                    TARGET_DIR: targetDir,
-                },
-                shell: '/bin/bash',
-                encoding: 'utf-8',
-            });
-
-            if (stderr) {
-                console.error(`Stderr: ${stderr.toString()}`);
-            }
-
-            console.log(`Stdout: ${stdout.toString()}`);
-            result = { success: true, message: `${actionType} action completed successfully.` };
-
-        } catch (error) {
-            console.error(`Error occurred while executing ${actionType} on service "${serviceName}": ${error.message}`);
-            if (error.stderr) console.error(`Stderr: ${error.stderr.toString()}`);
-            result = { success: false, message: `Error during ${actionType}: ${error.message}` };
-        }
-
-        processingPowerAction.delete(actionType);
-        return result;
+        return runPowerAction(action, serviceName, path.join(this.#containerDir, serviceName));
     }
 
     /**
@@ -325,29 +286,20 @@ class DockerModule {
         }
         else {
             try{
-                result = {...result, ...(await EnvUtils.loadFromPath(envPath))};
+                result = {...result, ...MaskUtils.maskEnv(await EnvUtils.loadFromPath(envPath))};
             } catch (error) {
                 console.error(`Error loading .env for service "${serviceName}": ${error.message}`);
             }
         }
 
-        let dockerYmlPath = path.join(this.#containerDir, serviceName, 'docker-compose.yml');
-        if (!fs.existsSync(dockerYmlPath)) {
-            console.error(`Error: docker-compose.yml file not found for service "${serviceName}"`);
+        try {
+            const selected = await selectComposeFile(path.join(this.#containerDir, serviceName));
+            const version = await ConfigUtils.identifyConfigVersion(selected.path);
+            const ymlConfig = MaskUtils.maskCompose(await YmlUtils.loadFromPath(selected.path));
+            result = {...result, dockerCompose: { ...ymlConfig, config_version: version }};
         }
-        else {
-            try {
-                
-                const version = await ConfigUtils.identifyConfigVersion(dockerYmlPath);
-
-                
-                const ymlConfig = await YmlUtils.loadFromPath(dockerYmlPath);
-                ymlConfig['config_version'] = version;
-                result = {...result, dockerCompose: ymlConfig};
-            }
-            catch (error) {
-                console.error(`Error loading docker-compose.yml for service "${serviceName}": ${error.message}`);
-            }
+        catch (error) {
+            console.error(`Error loading compose file for service "${serviceName}": ${error.message}`);
         }
 
         return result;
@@ -361,6 +313,7 @@ class DockerModule {
     async writeServiceEnvConfig(serviceName, envData) {
         if (!(await this.#checkServiceExists(serviceName))) return { success: false, message: 'Service not found' };
         
+        if (!envData || typeof envData !== 'object' || Array.isArray(envData)) return { success: false, message: 'envData must be an object' };
         let envPath = path.join(this.#containerDir, serviceName, '.env');
         try {
             let existingEnv = {};
@@ -368,7 +321,7 @@ class DockerModule {
                 existingEnv = await EnvUtils.loadFromPath(envPath);
             }
 
-            const mergedEnv = { ...existingEnv, ...envData };
+            const mergedEnv = MaskUtils.mergeEnvForWrite(existingEnv, envData);
             const envString = stringify(mergedEnv);
 
             await fs.promises.writeFile(envPath, envString, 'utf-8');
